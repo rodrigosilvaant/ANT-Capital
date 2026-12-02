@@ -1063,7 +1063,7 @@ let _user = null;
 // Quando o consultor abre os dados de um cliente, o app passa a exibir os
 // dados dele e TODA gravação é bloqueada aqui, na camada de dados.
 let _mc = null; // { id, nome, areas }
-const _RPC_PERMITIDAS_MC = ['consultor_dados_cliente','consultor_ajustes_cliente','consultor_listar_compartilhados','listar_clientes','get_my_role'];
+const _RPC_PERMITIDAS_MC = ['consultor_dados_cliente','consultor_ajustes_cliente','consultor_listar_compartilhados','listar_clientes','get_my_role','consultor_checkins_cliente'];
 let _ultimoAvisoMC = 0;
 function _avisoSomenteLeitura(){
   const agora = Date.now();
@@ -3845,7 +3845,321 @@ function renderChartDashboard(tm){
   });
 }
 
+// ===================== ANT · HÁBITOS =====================
+// Modo recomeço · semanas ativas · foco da semana · check-in semanal · regra do dia do pagamento
+// Tudo aqui é aditivo: se o SQL (ant_habitos.sql) ainda não foi rodado, os cartões que dependem dele não aparecem.
+let _antCache={uid:null,carregado:false,carregando:false,checkin:null,regra:null,semSql:false};
+
+function _antDiaAddISO(iso,n){
+  const d=new Date(iso+'T12:00:00'); d.setDate(d.getDate()+n);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+// Segunda-feira da semana (mesma regra do servidor: date_trunc('week'))
+function _antSemanaIni(iso){ const d=new Date(iso+'T12:00:00'); return _antDiaAddISO(iso,-((d.getDay()+6)%7)); }
+function _antDiasDesde(iso){ return Math.round((new Date(_hojeISO()+'T12:00:00')-new Date(iso+'T12:00:00'))/86400000); }
+function _antUltimoLancamento(){
+  const hoje=_hojeISO(); let u=null;
+  (trans||[]).forEach(t=>{ const d=String(t.data||'').slice(0,10); if(d&&d<=hoje&&(!u||d>u)) u=d; });
+  return u;
+}
+function _antUid(){ return (_user&&_user.id)||''; }
+function _antParseValor(s){
+  s=String(s==null?'':s).replace(/[^\d,.\-]/g,'');
+  if(s.indexOf(',')>=0) s=s.replace(/\./g,'').replace(',','.');
+  else if(/^\d{1,3}(\.\d{3})+$/.test(s)) s=s.replace(/\./g,'');
+  const n=Number(s); return isFinite(n)&&n>0?Math.round(n*100)/100:0;
+}
+
+// ---------- Semanas ativas (substitui a sequência de dias seguidos) ----------
+function _antSemanasAtivas(){
+  const hoje=_hojeISO(), set=new Set();
+  (trans||[]).forEach(t=>{ const d=String(t.data||'').slice(0,10); if(d&&d<=hoje) set.add(_antSemanaIni(d)); });
+  const w0=_antSemanaIni(hoje), semanas=[];
+  for(let i=3;i>=0;i--) semanas.push(set.has(_antDiaAddISO(w0,-7*i)));
+  return {ativas:semanas.filter(Boolean).length,semanas:semanas,total:(trans||[]).length};
+}
+function _antHtmlSemanas(){
+  const s=_antSemanasAtivas(); if(!s.total) return '';
+  const msgs=[
+    'Uma pausa faz parte do caminho. Um registro hoje já retoma o ritmo.',
+    'Você registrou em 1 das últimas 4 semanas. Um registro hoje já faz diferença.',
+    'Você registrou em 2 das últimas 4 semanas. Cada semana conta, sem pressa.',
+    'Você registrou em 3 das últimas 4 semanas. O hábito está se formando.',
+    'Você registrou nas últimas 4 semanas. Parabéns pela constância!'
+  ];
+  const bolas=s.semanas.map(a=>'<span style="width:14px;height:14px;border-radius:50%;display:inline-block;background:'+(a?'var(--success)':'transparent')+';border:2px solid '+(a?'var(--success)':'var(--border2)')+'"></span>').join('');
+  return '<div style="display:flex;align-items:center;gap:12px;padding:10px 14px;background:var(--bg2);border-radius:10px;margin-bottom:1rem">'
+    +'<div style="display:flex;gap:5px;flex-shrink:0" title="Últimas 4 semanas (a mais recente à direita)">'+bolas+'</div>'
+    +'<div><div style="font-size:13px;font-weight:600;color:var(--navy)">'+s.ativas+' de 4 semanas ativas</div>'
+    +'<div style="font-size:11px;color:var(--text2);line-height:1.5">'+msgs[s.ativas]+'</div></div></div>';
+}
+
+// ---------- Modo recomeço ----------
+function _antPrecisaRecomeco(){
+  if(_mc||!(trans||[]).length) return false;
+  const u=_antUltimoLancamento(); if(!u||_antDiasDesde(u)<7) return false;
+  try{ if(localStorage.getItem('ant_recomeco_'+_antUid())===_hojeISO()) return false; }catch(e){}
+  return true;
+}
+function _antMarcarRecomeco(){ try{ localStorage.setItem('ant_recomeco_'+_antUid(),_hojeISO()); }catch(e){} }
+function _antIniciarRecomeco(){ _antMarcarRecomeco(); setTab('lancamentos'); }
+function _antDispensarRecomeco(){ _antMarcarRecomeco(); render(); }
+function _antHtmlRecomeco(){
+  return '<div style="background:linear-gradient(135deg,var(--navy) 0%,var(--blue) 100%);border-radius:var(--radius-xl);padding:1.25rem 1.5rem;color:#fff;margin-bottom:1.25rem">'
+    +'<div style="font-size:17px;font-weight:600;margin-bottom:6px">Que bom ter você de volta 👋</div>'
+    +'<div style="font-size:13px;line-height:1.65;opacity:.92;margin-bottom:14px">Pausas acontecem com todo mundo. Aqui não existe atraso: a gente retoma de hoje. Para recomeçar, basta um passo pequeno, registrar uma entrada ou um gasto de hoje.</div>'
+    +'<div style="display:flex;gap:10px;flex-wrap:wrap">'
+    +'<button onclick="_antIniciarRecomeco()" style="padding:10px 16px;background:#fff;color:var(--navy);border:none;border-radius:var(--radius);font-size:13px;font-weight:600;cursor:pointer">Registrar algo de hoje</button>'
+    +'<button onclick="_antDispensarRecomeco()" style="padding:10px 14px;background:transparent;color:#fff;border:1px solid rgba(255,255,255,.4);border-radius:var(--radius);font-size:13px;cursor:pointer">Agora não</button>'
+    +'</div></div>';
+}
+
+// ---------- Foco da semana ----------
+function _antCalcFoco(){
+  const c=_antCache.checkin;
+  if(c&&c.foco&&String(c.foco).trim()&&c.semana&&_antDiasDesde(String(c.semana).slice(0,10))<=13)
+    return {texto:String(c.foco).trim(),nota:'Escolhido por você no check-in.',acao:null};
+  let itens=[]; try{ itens=_itensAPagar(); }catch(e){}
+  const atras=itens.filter(i=>_diasAte(i.vencimento)<0).sort((a,b)=>String(a.vencimento).localeCompare(String(b.vencimento)));
+  if(atras.length) return {texto:'Pagar ou reagendar a conta "'+atras[0].descricao+'" ('+fmt(atras[0].valor)+')',acao:{rotulo:'Ver contas a pagar',js:"setTab('pagar')"}};
+  const prox=itens.filter(i=>{const d=_diasAte(i.vencimento);return d>=0&&d<=3;}).sort((a,b)=>String(a.vencimento).localeCompare(String(b.vencimento)));
+  if(prox.length) return {texto:'Deixar "'+prox[0].descricao+'" ('+fmt(prox[0].valor)+') separada para pagar até '+_ddmm(prox[0].vencimento),acao:{rotulo:'Ver contas a pagar',js:"setTab('pagar')"}};
+  const ym=_hojeISO().slice(0,7), gastos={};
+  (trans||[]).forEach(t=>{ if(t.tipo==='despesa'&&String(t.data).slice(0,7)===ym) gastos[t.categoria]=(gastos[t.categoria]||0)+Number(t.valor||0); });
+  let pior=null;
+  (limites||[]).forEach(l=>{ const ex=(gastos[l.categoria]||0)-Number(l.valor||0); if(ex>0&&(!pior||ex>pior.ex)) pior={cat:l.categoria,ex:ex}; });
+  if(pior) return {texto:'Segurar os gastos em "'+pior.cat+'" até o fim do mês (já passou '+fmt(pior.ex)+' do limite)',acao:{rotulo:'Ver orçamento',js:"cadTab='orcamento';setTab('cadastros')"}};
+  const ativas=(metas||[]).filter(m=>!m.concluida&&Number(m.valor_alvo)>0);
+  if(ativas.length){
+    const m=ativas.slice().sort((a,b)=>String(a.prazo||'9999').localeCompare(String(b.prazo||'9999')))[0];
+    return {texto:'Dar um passo na meta "'+m.nome+'": separar qualquer valor, mesmo pequeno',acao:{rotulo:'Ver metas',js:"setTab('metas')"}};
+  }
+  const u=_antUltimoLancamento();
+  if(!u||_antDiasDesde(u)>=3) return {texto:'Registrar os gastos dos últimos dias',acao:{rotulo:'Ir para lançamentos',js:"setTab('lancamentos')"}};
+  return {texto:'Fazer o seu check-in da semana',acao:{rotulo:'Fazer agora',js:'_antAbrirCheckin()'}};
+}
+function _antHtmlFoco(){
+  const f=_antCalcFoco(); if(!f) return '';
+  return '<div style="background:#fff;border:1px solid var(--border);border-left:4px solid var(--blue);border-radius:var(--radius-lg);padding:14px 16px;margin-bottom:1rem">'
+    +'<div class="section-title" style="margin-bottom:4px">🎯 Seu foco desta semana</div>'
+    +'<div style="font-size:14px;font-weight:600;color:var(--navy);line-height:1.5">'+_escH(f.texto)+'</div>'
+    +'<div style="font-size:11.5px;color:var(--text2);margin:4px 0 '+(f.acao?'10':'0')+'px">'+_escH(f.nota||'Só isso. O resto pode esperar.')+'</div>'
+    +(f.acao?'<button class="btn-outline" style="font-size:12px" onclick="'+f.acao.js+'">'+_escH(f.acao.rotulo)+'</button>':'')
+    +'</div>';
+}
+
+// ---------- Check-in semanal ----------
+const _ANT_HUMOR={1:['😞','Difícil'],2:['😕','Puxada'],3:['😐','Normal'],4:['🙂','Boa'],5:['😄','Ótima']};
+function _antAbrirModal(id){
+  let m=document.getElementById(id);
+  if(!m){ m=document.createElement('div'); m.id=id; m.className='modal-bg'; m.style.display='none'; document.body.appendChild(m); }
+  return m;
+}
+function _antFecharModal(id){ const m=document.getElementById(id); if(m) m.style.display='none'; }
+function _antCheckinDaSemana(){
+  const c=_antCache.checkin;
+  return (c&&c.semana&&String(c.semana).slice(0,10)===_antSemanaIni(_hojeISO()))?c:null;
+}
+function _antHtmlCheckin(){
+  const c=_antCheckinDaSemana();
+  if(c){
+    const h=_ANT_HUMOR[c.humor]||['✅',''];
+    return '<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;background:rgba(15,110,86,.08);border-radius:10px;margin-bottom:1rem;font-size:13px;color:var(--success)">'
+      +'<span style="font-size:20px">'+h[0]+'</span><span style="flex:1;font-weight:600">Check-in desta semana feito</span>'
+      +'<button class="btn-outline" style="font-size:11px" onclick="_antAbrirCheckin()">Rever</button></div>';
+  }
+  return '<div style="background:#fff;border:1px solid var(--border);border-radius:var(--radius-lg);padding:14px 16px;margin-bottom:1rem;display:flex;align-items:center;gap:14px;flex-wrap:wrap">'
+    +'<div style="font-size:26px">📝</div>'
+    +'<div style="flex:1;min-width:200px"><div style="font-size:14px;font-weight:600;color:var(--navy)">Check-in da semana</div>'
+    +'<div style="font-size:12px;color:var(--text2);line-height:1.5">3 perguntas, 30 segundos. Ajuda a manter o rumo sem exigir registros todos os dias.</div></div>'
+    +'<button class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px" onclick="_antAbrirCheckin()">Fazer agora</button></div>';
+}
+function _antPintarHumor(){
+  for(let i=1;i<=5;i++){
+    const b=document.getElementById('ant-hm-'+i); if(!b) continue;
+    const on=window._antHumor===i;
+    b.style.background=on?'var(--navy)':'var(--bg2)'; b.style.color=on?'#fff':'var(--text)';
+    b.style.borderColor=on?'var(--navy)':'var(--border2)';
+  }
+}
+function _antEscolherHumor(n){ window._antHumor=n; _antPintarHumor(); }
+function _antAbrirCheckin(){
+  if(_mc||_antCache.semSql) return;
+  const m=_antAbrirModal('modal-ant-checkin'), c=_antCheckinDaSemana();
+  window._antHumor=c?Number(c.humor)||0:0;
+  const bots=[1,2,3,4,5].map(n=>'<button id="ant-hm-'+n+'" onclick="_antEscolherHumor('+n+')" style="flex:1;padding:10px 4px;border:1px solid var(--border2);border-radius:var(--radius);background:var(--bg2);cursor:pointer;font-size:11px;line-height:1.4"><div style="font-size:22px">'+_ANT_HUMOR[n][0]+'</div>'+_ANT_HUMOR[n][1]+'</button>').join('');
+  m.innerHTML='<div class="modal" id="ant-ck-corpo"><h2>📝 Check-in da semana</h2>'
+    +'<label class="ret-label">Como foi sua semana com o dinheiro?</label>'
+    +'<div style="display:flex;gap:6px;margin-bottom:14px">'+bots+'</div>'
+    +'<label class="ret-label">Algum gasto ou situação que te incomodou? (opcional)</label>'
+    +'<textarea id="ant-ck-incomodou" rows="3" maxlength="600" style="width:100%;margin-bottom:14px" placeholder="Pode escrever do seu jeito.">'+_escH(c?c.incomodou||'':'')+'</textarea>'
+    +'<label class="ret-label">Qual será o seu foco na próxima semana? (opcional)</label>'
+    +'<input id="ant-ck-foco" maxlength="160" style="width:100%;margin-bottom:6px" placeholder="Ex.: pagar a conta de luz em dia" value="'+_escH(c?c.foco||'':'')+'"/>'
+    +'<div style="font-size:11px;color:var(--text3);margin-bottom:14px">Escolha uma coisa só. Ela vai aparecer no seu painel.</div>'
+    +'<label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--text2);line-height:1.5;margin-bottom:16px;cursor:pointer"><input type="checkbox" id="ant-ck-comp" '+((!c||c.compartilhar!==false)?'checked':'')+' style="margin-top:2px"/> Quero que meu consultor veja este check-in (só se eu compartilhar meus dados com ele).</label>'
+    +'<div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn-outline" onclick="_antFecharModal(\'modal-ant-checkin\')">Fechar</button>'
+    +'<button class="btn-primary" id="ant-ck-btn" style="width:auto;padding:10px 20px" onclick="_antSalvarCheckin()">Salvar check-in</button></div></div>';
+  m.style.display='flex'; _antPintarHumor();
+}
+async function _antSalvarCheckin(){
+  const humor=window._antHumor||0;
+  if(!humor){ showToast('📝','Como foi a semana?','Toque em um dos rostinhos para escolher.',3000); return; }
+  const inc=(document.getElementById('ant-ck-incomodou').value||'').trim().slice(0,600);
+  const foco=(document.getElementById('ant-ck-foco').value||'').trim().slice(0,160);
+  const comp=!!document.getElementById('ant-ck-comp').checked;
+  const btn=document.getElementById('ant-ck-btn'); if(btn){btn.disabled=true;btn.textContent='Salvando...';}
+  const semana=_antSemanaIni(_hojeISO());
+  const {error}=await sb.rpc('checkin_salvar',{p_semana:semana,p_humor:humor,p_incomodou:inc,p_foco:foco,p_compartilhar:comp});
+  if(error){ if(btn){btn.disabled=false;btn.textContent='Salvar check-in';} showToast('❌','Não foi possível salvar',error.message,4000); return; }
+  _antCache.checkin={semana:semana,humor:humor,incomodou:inc,foco:foco,compartilhar:comp};
+  _antPreencher();
+  const corpo=document.getElementById('ant-ck-corpo');
+  if(corpo) corpo.innerHTML='<div style="text-align:center;padding:.5rem 0 1rem"><div style="font-size:40px;margin-bottom:8px">✅</div>'
+    +'<h2 style="margin-bottom:8px">Check-in feito!</h2>'
+    +'<p style="font-size:13px;color:var(--text2);line-height:1.6;margin:0 0 18px">Isso vale mais do que a perfeição. Continuar aparecendo é o que muda o resultado.</p></div>'
+    +'<div style="display:flex;flex-direction:column;gap:8px">'
+    +'<button class="btn-primary" onclick="_antConversarBen()">💬 Conversar com o Ben sobre minha semana</button>'
+    +'<button class="btn-outline" style="padding:10px" onclick="_antFecharModal(\'modal-ant-checkin\')">Fechar</button></div>';
+}
+function _antConversarBen(){
+  const c=_antCache.checkin||{}, nomes={1:'bem difícil',2:'puxada',3:'normal',4:'boa',5:'ótima'};
+  let txt='Fiz meu check-in da semana: foi uma semana '+(nomes[c.humor]||'normal')+'.';
+  if(c.incomodou) txt+=' O que me incomodou: '+c.incomodou+'.';
+  if(c.foco) txt+=' Meu foco para a próxima semana: '+c.foco+'.';
+  txt+=' Pode me ajudar a transformar isso em um passo simples e possível?';
+  _antFecharModal('modal-ant-checkin'); setTab('assistente');
+  setTimeout(function(){ const i=document.getElementById('chat-input-text'); if(i){ i.value=txt; try{i.dispatchEvent(new Event('input'));}catch(e){} i.focus(); } },400);
+}
+
+// ---------- Regra do dia do pagamento ----------
+function _antDiaEfetivo(dia){ const h=_hojeISO(), ult=new Date(Number(h.slice(0,4)),Number(h.slice(5,7)),0).getDate(); return Math.min(Number(dia),ult); }
+function _antHtmlRegra(){
+  const r=_antCache.regra, hoje=_hojeISO(), ym=hoje.slice(0,7);
+  if(!r||!r.ativa){
+    if((trans||[]).length<5) return '';
+    try{ if(localStorage.getItem('ant_regra_convite_'+_antUid())==='1') return ''; }catch(e){}
+    return '<div style="background:#fff;border:1px dashed var(--border2);border-radius:var(--radius-lg);padding:14px 16px;margin-bottom:1rem">'
+      +'<div style="font-size:14px;font-weight:600;color:var(--navy);margin-bottom:4px">💼 Separe o dinheiro antes de gastar</div>'
+      +'<div style="font-size:12px;color:var(--text2);line-height:1.6;margin-bottom:10px">Defina um dia do mês e quanto vai para reserva, dívida e metas. O app lembra você, e você agenda a transferência no seu banco. O que sai antes não vira gasto sem querer.</div>'
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px" onclick="_antAbrirRegra()">Configurar</button>'
+      +'<button class="btn-outline" onclick="_antDispensarConviteRegra()">Agora não</button></div></div>';
+  }
+  if(r.ultimo_ok===ym)
+    return '<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;background:rgba(15,110,86,.08);border-radius:10px;margin-bottom:1rem;font-size:13px;color:var(--success)"><span style="font-size:18px">💼</span><span style="flex:1;font-weight:600">Dinheiro do mês já separado</span><button class="btn-outline" style="font-size:11px" onclick="_antAbrirRegra()">Editar regra</button></div>';
+  if(Number(hoje.slice(8,10))<_antDiaEfetivo(r.dia)) return '';
+  const itens=(r.itens||[]), total=itens.reduce((s,i)=>s+Number(i.valor||0),0);
+  const lista=itens.map(i=>'<div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0"><span>'+_escH(i.nome)+'</span><strong>'+fmt(Number(i.valor||0))+'</strong></div>').join('');
+  return '<div style="background:#fff;border:1px solid var(--border);border-left:4px solid var(--success);border-radius:var(--radius-lg);padding:14px 16px;margin-bottom:1rem">'
+    +'<div class="section-title" style="margin-bottom:6px">💼 Dia de separar o seu dinheiro</div>'+lista
+    +'<div style="display:flex;justify-content:space-between;font-size:13px;border-top:1px solid var(--border);margin-top:6px;padding-top:8px"><span>Total</span><strong>'+fmt(total)+'</strong></div>'
+    +'<div style="font-size:11.5px;color:var(--text2);line-height:1.6;margin:8px 0 12px">O app não movimenta dinheiro: ele lembra você. Faça a transferência (ou agende) no seu banco, quando puder esta semana.</div>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn-primary" style="width:auto;padding:9px 16px;font-size:13px" onclick="_antMarcarRegra()">Já separei ✓</button>'
+    +'<button class="btn-outline" onclick="_antAbrirRegra()">Editar regra</button></div></div>';
+}
+function _antDispensarConviteRegra(){ try{ localStorage.setItem('ant_regra_convite_'+_antUid(),'1'); }catch(e){} _antPreencher(); }
+function _antAbrirRegra(){
+  if(_mc||_antCache.semSql) return;
+  const m=_antAbrirModal('modal-ant-regra'), r=_antCache.regra||{}, itens=(r.itens||[]).slice(0,3);
+  const ph=['Reserva de emergência','Parcela extra da dívida','Meta (viagem, curso...)'];
+  const linhas=[0,1,2].map(i=>{ const it=itens[i]||{};
+    return '<div style="display:flex;gap:8px;margin-bottom:8px"><input id="ant-rg-n'+i+'" maxlength="60" placeholder="'+ph[i]+'" value="'+_escH(it.nome||'')+'" style="flex:1.6"/>'
+      +'<input id="ant-rg-v'+i+'" inputmode="decimal" placeholder="R$ 0,00" value="'+(it.valor?String(it.valor).replace('.',','):'')+'" style="flex:1"/></div>'; }).join('');
+  m.innerHTML='<div class="modal"><h2>💼 Regra do dia do pagamento</h2>'
+    +'<label class="ret-label">Em que dia do mês você costuma receber?</label>'
+    +'<input id="ant-rg-dia" type="number" min="1" max="31" style="width:100%;margin-bottom:14px" placeholder="Ex.: 5" value="'+(r.dia||'')+'"/>'
+    +'<label class="ret-label">O que você quer separar? (preencha só o que fizer sentido)</label>'+linhas
+    +'<div style="font-size:11.5px;color:var(--text3);line-height:1.6;margin:4px 0 16px">Comece pequeno. Um valor que cabe no mês é melhor do que um valor ideal que você não consegue manter.</div>'
+    +'<div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">'
+    +(r.ativa?'<button class="btn-outline" onclick="_antSalvarRegra(false)">Desativar</button>':'')
+    +'<button class="btn-outline" onclick="_antFecharModal(\'modal-ant-regra\')">Cancelar</button>'
+    +'<button class="btn-primary" id="ant-rg-btn" style="width:auto;padding:10px 20px" onclick="_antSalvarRegra(true)">Salvar regra</button></div></div>';
+  m.style.display='flex';
+}
+async function _antSalvarRegra(ativa){
+  const r0=_antCache.regra||{};
+  let dia=parseInt((document.getElementById('ant-rg-dia')||{}).value,10);
+  const itens=[0,1,2].map(i=>({nome:((document.getElementById('ant-rg-n'+i)||{}).value||'').trim().slice(0,60),valor:_antParseValor((document.getElementById('ant-rg-v'+i)||{}).value)})).filter(i=>i.valor>0).map(i=>({nome:i.nome||'Separar',valor:i.valor}));
+  if(ativa){
+    if(!(dia>=1&&dia<=31)){ showToast('💼','Informe o dia do mês','Um número de 1 a 31.',3000); return; }
+    if(!itens.length){ showToast('💼','Informe pelo menos um valor','Preencha o nome e o valor de uma linha.',3000); return; }
+  } else { dia=r0.dia||1; }
+  const btn=document.getElementById('ant-rg-btn'); if(btn){btn.disabled=true;btn.textContent='Salvando...';}
+  const {error}=await sb.rpc('regra_pagamento_salvar',{p_dia:dia,p_itens:ativa?itens:(r0.itens||[]),p_ativa:!!ativa});
+  if(error){ if(btn){btn.disabled=false;btn.textContent='Salvar regra';} showToast('❌','Não foi possível salvar',error.message,4000); return; }
+  _antCache.regra={dia:dia,itens:ativa?itens:(r0.itens||[]),ativa:!!ativa,ultimo_ok:r0.ultimo_ok||null};
+  _antFecharModal('modal-ant-regra'); _antPreencher();
+  showToast('💼',ativa?'Regra salva':'Regra desativada',ativa?'Quando chegar o dia, o painel vai lembrar você.':'Você pode reativar quando quiser.',3500);
+}
+async function _antMarcarRegra(){
+  const ym=_hojeISO().slice(0,7);
+  const {error}=await sb.rpc('regra_pagamento_marcar',{p_mes:ym});
+  if(error){ showToast('❌','Não foi possível registrar',error.message,4000); return; }
+  if(_antCache.regra) _antCache.regra.ultimo_ok=ym;
+  _antPreencher(); showToast('✅','Muito bem!','Dinheiro separado neste mês. É assim que o patrimônio nasce.',4000);
+}
+
+// ---------- Montagem, carga e painel do consultor ----------
+function _antHtmlBloco(){
+  if(_mc) return '';
+  if(_antPrecisaRecomeco()) return _antHtmlRecomeco();
+  if(!_antCache.carregado||_antCache.semSql) return '';
+  return _antHtmlFoco()+_antHtmlCheckin()+_antHtmlRegra();
+}
+function _blocoAnt(){ return '<div id="ant-bloco">'+_antHtmlBloco()+'</div>'; }
+function _antPreencher(){
+  if(_mc) return;
+  const el=document.getElementById('ant-bloco'); if(el) el.innerHTML=_antHtmlBloco();
+}
+async function _antCarregar(){
+  if(_mc||!_user) return;
+  if(_antCache.uid!==_user.id) _antCache={uid:_user.id,carregado:false,carregando:false,checkin:null,regra:null,semSql:false};
+  if(_antCache.carregado||_antCache.carregando) return;
+  _antCache.carregando=true;
+  try{
+    const falha=function(){ return {data:null,error:{message:'falha'}}; };
+    const rs=await Promise.all([
+      Promise.resolve(sb.rpc('checkin_ultimo')).then(function(r){return r;},falha),
+      Promise.resolve(sb.rpc('regra_pagamento_obter')).then(function(r){return r;},falha),
+      Promise.resolve(sb.rpc('contas_pagar_listar')).then(function(r){return r;},falha)
+    ]);
+    const ck=rs[0], rg=rs[1], cp=rs[2];
+    if(ck.error&&rg.error) _antCache.semSql=true;
+    _antCache.checkin=(!ck.error&&ck.data&&ck.data.semana)?ck.data:null;
+    _antCache.regra=(!rg.error&&rg.data&&rg.data.dia)?rg.data:null;
+    if(!cp.error&&Array.isArray(cp.data)&&!(contasPagar&&contasPagar.length)) contasPagar=cp.data;
+  }catch(e){ console.warn('[ANT hábitos]',e); _antCache.semSql=true; }
+  _antCache.carregado=true; _antCache.carregando=false;
+  _antPreencher();
+}
+async function _antPainelConsultor(){
+  if(!_mc) return;
+  const id=_mc.id;
+  const {data,error}=await sb.rpc('consultor_checkins_cliente',{p_cliente_id:id,p_limite:8});
+  if(!_mc||_mc.id!==id) return;
+  const el=document.getElementById('ant-bloco'); if(!el) return;
+  if(error||!Array.isArray(data)){ el.innerHTML=''; return; }
+  const itens=data.map(function(c){
+    const h=_ANT_HUMOR[c.humor]||['•',''];
+    return '<div style="padding:10px 0;border-top:1px solid var(--border)"><div style="font-size:12px;color:var(--text2);margin-bottom:3px">'+h[0]+' Semana de '+_ddmm(String(c.semana).slice(0,10))+' · '+h[1]+'</div>'
+      +(c.incomodou?'<div style="font-size:13px;line-height:1.5;margin-bottom:3px"><strong>Incomodou:</strong> '+_escH(c.incomodou)+'</div>':'')
+      +(c.foco?'<div style="font-size:13px;line-height:1.5"><strong>Foco:</strong> '+_escH(c.foco)+'</div>':'')+'</div>';
+  }).join('');
+  el.innerHTML='<div class="card" style="margin-bottom:1.25rem"><p class="section-title" style="margin:0 0 6px">📝 Check-ins do cliente</p>'
+    +(itens||'<p style="font-size:13px;color:var(--text2);margin:0">Nenhum check-in compartilhado ainda.</p>')+'</div>';
+}
+function _antAposRender(){
+  if(_mc){ _antPainelConsultor(); return; }
+  _antCarregar();
+}
+
+// O painel original vira _renderDashboardBase; este wrapper só acrescenta o pós-processamento.
 function renderDashboard(){
+  _renderDashboardBase();
+  try{ _antAposRender(); }catch(e){ console.warn('[ANT hábitos]',e); }
+}
+// =================== fim ANT · HÁBITOS ===================
+
+function _renderDashboardBase(){
   const tm=getTransMes(),tf=getTransfMes();
   const entradas=tm.filter(t=>t.tipo==="receita").reduce((s,t)=>s+t.valor,0);
   const saidas=tm.filter(t=>t.tipo==="despesa").reduce((s,t)=>s+t.valor,0);
@@ -3966,11 +4280,7 @@ function renderDashboard(){
     }).join('')}</div>`;
 
   // === GAMIFICATION (small badge) ===
-  const {streak}=calcularStreak();
-  const gamBadge=streak>0?`<div style="display:flex;align-items:center;gap:8px;padding:10px 14px;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.25);border-radius:10px;margin-bottom:1rem">
-    <span style="font-size:20px">🔥</span>
-    <div><div style="font-size:13px;font-weight:600;color:#d97706">${streak} ${streak===1?'dia':'dias'} consecutivos</div><div style="font-size:11px;color:var(--text2)">Mantenha o ritmo de registros!</div></div>
-  </div>`:'';
+  const gamBadge=_antHtmlSemanas();
 
   const totalAtivosPatr=patrimonio.reduce((s,p)=>s+(p.valor_atual||0),0);
   const totalPassivosPatr=dividas.filter(d=>!d.quitada).reduce((s,d)=>s+(d.valorTotal||0),0);
@@ -4027,6 +4337,9 @@ function renderDashboard(){
   document.getElementById('view-dashboard').innerHTML=`
     ${mesPicker()}
     ${_slotPlanejador()}
+
+    <!-- ANT HÁBITOS: recomeço, foco, check-in, regra do pagamento (ou check-ins do cliente, no modo consultor) -->
+    ${_blocoAnt()}
 
     <!-- CONTAS: SALDO TOTAL -->
     ${_blocoSaldoContas()}
